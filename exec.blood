@@ -1,0 +1,80 @@
+namespace rakesift
+
+@derive(Copy)
+pub struct SizeFilter {
+    pub active: bool
+    pub more: bool
+    pub bytes: u64
+}
+
+pub fn parse_size(s: str) -> SizeFilter fails { Fault } {
+    if s.len() == 0 { return SizeFilter { active: false, more: true, bytes: 0 } }
+    let t = s.clone()
+    let more = true
+    if t.starts_with("+") { t = slice_str(t, 1, t.len()) }
+    else if t.starts_with("-") { more = false; t = slice_str(t, 1, t.len()) }
+    let mult = 1u64
+    let last = lower_ascii(slice_str(t, t.len() - 1, t.len()))
+    if last == "k" { mult = 1024; t = slice_str(t, 0, t.len() - 1) }
+    else if last == "m" { mult = 1024 * 1024; t = slice_str(t, 0, t.len() - 1) }
+    else if last == "g" { mult = 1024 * 1024 * 1024; t = slice_str(t, 0, t.len() - 1) }
+    let n = parse_num(t, "--size")?
+    SizeFilter { active: true, more: more, bytes: n * mult }
+}
+
+pub struct Filters {
+    pub name: Option<regex.Matcher>
+    pub name_slash: bool
+    pub globs: Vec<str>
+    pub kind: str
+    pub exts: Vec<str>
+    pub newer: Option<i64>
+    pub older: Option<i64>
+    pub size: SizeFilter
+}
+
+fn ext_of(name: str) -> str {
+    let i: Option<u64> = try { Option.Some(name.rfind(".")?) } catch { std.NotFound { .. } => Option.None<u64> }
+    match i {
+        Option.Some(k) => lower_ascii(slice_str(name, k + 1, name.len())),
+        Option.None => "",
+    }
+}
+
+pub fn passes(f: Filters, e: Found) -> bool {
+    if f.kind == "f" && e.is_dir { return false }
+    if f.kind == "d" && !e.is_dir { return false }
+    if f.exts.len() > 0 {
+        if e.is_dir { return false }
+        let ext = ext_of(basename_of(e.rel))
+        let ok = false
+        for x in f.exts { if x == ext { ok = true } }
+        if !ok { return false }
+    }
+    match f.newer { Option.Some(t) => { if e.mtime <= t { return false } }, Option.None => {} }
+    match f.older { Option.Some(t) => { if e.mtime >= t { return false } }, Option.None => {} }
+    if f.size.active {
+        if e.is_dir { return false }
+        if f.size.more && e.size <= f.size.bytes { return false }
+        if !f.size.more && e.size >= f.size.bytes { return false }
+    }
+    if f.globs.len() > 0 {
+        let ok = false
+        for g in f.globs {
+            if g.contains("/") { if glob_match(g, e.rel) { ok = true } }
+            else if glob_match(g, basename_of(e.rel)) { ok = true }
+        }
+        if !ok { return false }
+    }
+    match f.name {
+        Option.Some(m) => {
+            if f.name_slash { regex.is_match(m, e.rel) } else { regex.is_match(m, basename_of(e.rel)) }
+        }
+        Option.None => true,
+    }
+}
+
+pub fn mtime_of(path: str) -> i64 needs { std.sys.Fs } fails { Fault } {
+    let s = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => { fail Fault { msg: "cannot stat '${path}'" } } }
+    s.modified.ns
+}

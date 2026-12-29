@@ -1,0 +1,184 @@
+namespace rakesift
+
+test "glob star does not cross slash" {
+    assert glob_match("*.blood", "main.blood")
+    assert !glob_match("*.blood", "src/main.blood")
+    assert glob_match("src/*.blood", "src/main.blood")
+    assert !glob_match("src/*.blood", "src/a/main.blood")
+}
+
+test "glob double star crosses directories" {
+    assert glob_match("src/**", "src/a/b.blood")
+    assert glob_match("**/x.txt", "x.txt")
+    assert glob_match("**/x.txt", "a/b/x.txt")
+    assert glob_match("a/**/z", "a/z")
+    assert glob_match("a/**/z", "a/b/c/z")
+}
+
+test "glob question mark and classes" {
+    assert glob_match("?.txt", "a.txt")
+    assert !glob_match("?.txt", "ab.txt")
+    assert glob_match("[abc].txt", "b.txt")
+    assert !glob_match("[abc].txt", "d.txt")
+    assert glob_match("[a-c]x", "bx")
+    assert glob_match("[!a]x", "bx")
+    assert !glob_match("[!a]x", "ax")
+}
+
+test "ignore rules: basename, anchored, directory only" {
+    let rules = parse_ignore("", "*.log\n/build\ndocs/\n!keep.log\n# comment\n\n")
+    assert rules.len() == 4
+    assert is_ignored(rules, "a.log", false)
+    assert is_ignored(rules, "deep/dir/a.log", false)
+    assert !is_ignored(rules, "keep.log", false)
+    assert is_ignored(rules, "build", true)
+    assert !is_ignored(rules, "src/build", true)
+    assert is_ignored(rules, "docs", true)
+    assert !is_ignored(rules, "docs", false)
+    assert !is_ignored(rules, "main.blood", false)
+}
+
+test "ignore rules are relative to their directory" {
+    let rules = parse_ignore("sub", "*.tmp\n")
+    assert is_ignored(rules, "sub/a.tmp", false)
+    assert is_ignored(rules, "sub/deep/a.tmp", false)
+    assert !is_ignored(rules, "a.tmp", false)
+    assert !is_ignored(rules, "other/a.tmp", false)
+}
+
+test "negation after ignore re-includes" {
+    let rules = parse_ignore("", "cache/\n!cache/keep.txt\n")
+    assert is_ignored(rules, "cache", true)
+    assert !is_ignored(rules, "cache/keep.txt", false)
+}
+
+test "search finds matching lines with spans" {
+    let m = regex.Matcher.compile("TODO", regex.CompileOptions {})?
+    let r = search_text(m, "a.txt", "one\nTODO and TODO\nthree\n", 0, 0, false, 0)
+    assert r.match_lines == 1
+    assert r.match_count == 2
+    assert r.hits.len() == 1
+    assert r.hits[0].no == 2
+    assert r.hits[0].spans.len() == 2
+    assert r.hits[0].spans[1].0 == 9
+}
+
+test "search with context includes neighbours and merges" {
+    let m = regex.Matcher.compile("x", regex.CompileOptions {})?
+    let r = search_text(m, "a", "1\nx\n3\n4\nx\n6\n", 1, 1, false, 0)
+    assert r.match_lines == 2
+    assert r.hits.len() == 6
+    let r2 = search_text(m, "a", "1\n2\nx\n4\n", 0, 1, false, 0)
+    assert r2.hits.len() == 2
+    assert r2.hits[1].no == 4
+    assert !r2.hits[1].matched
+}
+
+test "invert match selects other lines" {
+    let m = regex.Matcher.compile("a", regex.CompileOptions {})?
+    let r = search_text(m, "f", "a\nb\nc\n", 0, 0, true, 0)
+    assert r.match_lines == 2
+    assert r.hits[0].text == "b"
+}
+
+test "max count limits matching lines" {
+    let m = regex.Matcher.compile("a", regex.CompileOptions {})?
+    let r = search_text(m, "f", "a\na\na\n", 0, 0, false, 2)
+    assert r.match_lines == 2
+}
+
+test "no trailing empty line and CRLF kept" {
+    assert split_lines("a\nb\n").len() == 2
+    assert split_lines("a\nb").len() == 2
+    assert split_lines("").len() == 0
+}
+
+test "binary detection" {
+    assert looks_binary([97u8, 0u8, 98u8])
+    assert !looks_binary([97u8, 10u8, 98u8])
+}
+
+test "fixed strings escape regex characters" {
+    assert escape_regex("a.b*c") == "a\\.b\\*c"
+    let c = Cli { fixed: true, ..defaults() }
+    let m = compile("a.b", c)?
+    assert regex.is_match(m, "xa.b")
+    assert !regex.is_match(m, "axb")
+}
+
+test "ignore case and word options" {
+    let c = Cli { ignore_case: true, ..defaults() }
+    let m = compile("todo", c)?
+    assert regex.is_match(m, "TODO")
+    let w = Cli { word: true, ..defaults() }
+    let m2 = compile("cat", w)?
+    assert regex.is_match(m2, "a cat.")
+    assert !regex.is_match(m2, "concat")
+}
+
+test "size filter parsing" {
+    let a = parse_size("+10K")?
+    assert a.active && a.more && a.bytes == 10240
+    let b = parse_size("-2M")?
+    assert b.active && !b.more && b.bytes == 2097152
+    let c = parse_size("5")?
+    assert c.more && c.bytes == 5
+    assert !parse_size("")?.active
+}
+
+test "filters by extension, type and glob" {
+    let f = Filters { name: Option.None<regex.Matcher>, name_slash: false, globs: [], kind: "f", exts: ["blood"], newer: Option.None<i64>, older: Option.None<i64>, size: SizeFilter { active: false, more: true, bytes: 0 } }
+    assert passes(f, Found { path: "x/a.blood", rel: "x/a.blood", is_dir: false, size: 1, mtime: 0 })
+    assert !passes(f, Found { path: "x/a.rs", rel: "x/a.rs", is_dir: false, size: 1, mtime: 0 })
+    assert !passes(f, Found { path: "x/d.blood", rel: "x/d.blood", is_dir: true, size: 1, mtime: 0 })
+    let g = Filters { globs: ["src/**"], exts: [], kind: "", ..f.clone() }
+    assert passes(g, Found { path: "src/a/b", rel: "src/a/b", is_dir: false, size: 1, mtime: 0 })
+    assert !passes(g, Found { path: "lib/b", rel: "lib/b", is_dir: false, size: 1, mtime: 0 })
+    let s = Filters { size: SizeFilter { active: true, more: true, bytes: 10 }, exts: [], kind: "", ..f.clone() }
+    assert passes(s, Found { path: "a", rel: "a", is_dir: false, size: 11, mtime: 0 })
+    assert !passes(s, Found { path: "a", rel: "a", is_dir: false, size: 10, mtime: 0 })
+}
+
+test "name regex matches base name or path" {
+    let m = regex.Matcher.compile("\\.md$", regex.CompileOptions {})?
+    let f = Filters { name: Option.Some(m), name_slash: false, globs: [], kind: "", exts: [], newer: Option.None<i64>, older: Option.None<i64>, size: SizeFilter { active: false, more: true, bytes: 0 } }
+    assert passes(f, Found { path: "d/r.md", rel: "d/r.md", is_dir: false, size: 1, mtime: 0 })
+    let m2 = regex.Matcher.compile("^docs/", regex.CompileOptions {})?
+    let g = Filters { name: Option.Some(m2), name_slash: true, ..f }
+    assert passes(g, Found { path: "docs/a", rel: "docs/a", is_dir: false, size: 1, mtime: 0 })
+    assert !passes(g, Found { path: "src/docs", rel: "src/docs", is_dir: false, size: 1, mtime: 0 })
+}
+
+test "argument parsing" {
+    let c = parse_args(["-in", "foo", "src"])?
+    assert c.ignore_case && c.line_numbers
+    assert c.pattern == "foo"
+    assert c.paths.len() == 1 && c.paths[0] == "src"
+    let f = parse_args(["find", "--ext", "rs", "--type", "f"])?
+    assert f.mode == .Find
+    assert f.exts.len() == 1 && f.exts[0] == "rs"
+    let k = parse_args(["-C", "2", "-A3", "--color=never", "x"])?
+    assert k.before == 2 && k.after == 3
+    assert k.color == .Never
+    let bad: Result<Cli, Fault> = try { Result.Ok(parse_args(["--nope", "x"])?) } catch { e => Result.Err(e) }
+    assert match bad { Result.Err(_) => true, Result.Ok(_) => false }
+}
+
+test "grep output formatting" {
+    let m = regex.Matcher.compile("b", regex.CompileOptions {})?
+    let r = search_text(m, "f.txt", "abc\n", 0, 0, false, 0)
+    let o = OutOpts { color: false, line_numbers: true, filename: true, only_matching: false, json: false, count: false, files_with_matches: false, print0: false, context: false }
+    assert format_grep(r, o) == "f.txt:1:abc\n"
+    assert format_grep(r, OutOpts { filename: false, ..o }) == "1:abc\n"
+    assert format_grep(r, OutOpts { count: true, ..o }) == "f.txt:1\n"
+    assert format_grep(r, OutOpts { files_with_matches: true, ..o }) == "f.txt\n"
+    assert format_grep(r, OutOpts { only_matching: true, ..o }) == "f.txt:1:b\n"
+    assert format_grep(r, OutOpts { json: true, ..o }) == "{\"type\":\"match\",\"path\":\"f.txt\",\"line\":1,\"text\":\"abc\",\"spans\":[[1,2]]}\n"
+}
+
+test "context output uses dashes and separators" {
+    let m = regex.Matcher.compile("x", regex.CompileOptions {})?
+    let r = search_text(m, "f", "a\nx\nb\nc\nd\nx\n", 1, 1, false, 0)
+    let o = OutOpts { color: false, line_numbers: true, filename: false, only_matching: false, json: false, count: false, files_with_matches: false, print0: false, context: true }
+    assert format_grep(r, o) == "1-a\n2:x\n3-b\n--\n5-d\n6:x\n"
+}

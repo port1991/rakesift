@@ -1,0 +1,246 @@
+namespace rakesift
+
+fn out(s: str) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+fn exists_quiet2(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+fn read_stdin() -> std.bytes.Bytes needs { std.sys.Stdio } {
+    try { std.sys.Stdio.read_all_bytes(std.u64.MAX)? } catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
+}
+
+fn display_path(p: str) -> str {
+    if p.starts_with("./") { slice_str(p, 2, p.len()) } else { p.clone() }
+}
+
+struct Collected {
+    files: Vec<Found>
+    errors: Vec<str>
+    single_file: bool
+}
+
+fn collect(paths: Vec<str>, c: Cli) -> Collected needs { std.sys.Fs } {
+    let files: Vec<Found> = []
+    let errors: Vec<str> = []
+    let single = paths.len() == 1
+    let wo = WalkOptions { hidden: c.hidden, no_ignore: c.no_ignore, follow: c.follow, max_depth: c.max_depth }
+    let only_file = false
+    for p in paths {
+        let w = walk(p, wo)
+        for e in w.errors { errors.push(e.clone()) }
+        if single && w.entries.len() == 1 && !w.entries[0].is_dir && w.entries[0].path == p { only_file = true }
+        let base = if p.ends_with("/") { slice_str(p, 0, p.len() - 1) } else { p.clone() }
+        for e in w.entries {
+            let label = e.path.clone()
+            if e.path == p && !e.is_dir { label = display_path(p) }
+            else if p != "." && p != "./" {
+                label = "${display_path(base)}/${e.rel}"
+            }
+            files.push(Found { path: e.path.clone(), rel: label, is_dir: e.is_dir, size: e.size, mtime: e.mtime })
+        }
+    }
+    Collected { files: files, errors: errors, single_file: only_file }
+}
+
+fn build_filters(c: Cli, name_pattern: str) -> Filters needs { std.sys.Fs } fails { Fault } {
+    let name: Option<regex.Matcher> = Option.None<regex.Matcher>
+    if name_pattern.len() > 0 {
+        let nc = Cli { ignore_case: c.ignore_case, fixed: false, word: false, ..defaults() }
+        let m = try { compile(name_pattern, nc)? } catch { regex.Refused { .. } => { fail Fault { msg: "bad name regex '${name_pattern}'" } } }
+        name = Option.Some(m)
+    }
+    let newer: Option<i64> = Option.None<i64>
+    let older: Option<i64> = Option.None<i64>
+    if c.newer.len() > 0 { newer = Option.Some(mtime_of(c.newer)?) }
+    if c.older.len() > 0 { older = Option.Some(mtime_of(c.older)?) }
+    Filters {
+        name: name, name_slash: name_pattern.contains("/"), globs: c.globs.clone(), kind: c.kind.clone(), exts: c.exts.clone(),
+        newer: newer, older: older, size: parse_size(c.size)?,
+    }
+}
+
+fn use_color(c: Cli) -> bool needs { std.sys.Stdio } {
+    match c.color {
+        ColorWhen.Always => true,
+        ColorWhen.Never => false,
+        ColorWhen.Auto => std.sys.Stdio.is_tty(1) && !c.json,
+    }
+}
+
+fn sort_found(files: Vec<Found>, key: str) -> Vec<Found> {
+    let f = files.clone()
+    if key == "size" { f.sort_by(|a, b| if a.size == b.size { std.text.cmp(a.path, b.path) } else if a.size > b.size { std.Ordering.Less } else { std.Ordering.Greater }) }
+    else if key == "mtime" { f.sort_by(|a, b| if a.mtime == b.mtime { std.text.cmp(a.path, b.path) } else if a.mtime > b.mtime { std.Ordering.Less } else { std.Ordering.Greater }) }
+    else if key == "path" { f.sort_by(|a, b| std.text.cmp(a.path, b.path)) }
+    f
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Threads } {
+    let parsed: Result<Cli, str> = try { Result.Ok(parse_args(args)?) } catch { Fault { msg: why } => Result.Err(why.clone()) }
+    let c = match parsed {
+        Result.Ok(x) => x,
+        Result.Err(f) => { err("rakesift: ${f}\nTry 'rakesift --help'."); return 2 }
+    }
+    if c.help { out(USAGE); return 0 }
+    if c.version { out("${VERSION}\n"); return 0 }
+    let started = std.perf.now_ns()
+    if c.mode == .Find { return run_find(c, started) }
+    run_grep(c, started)
+}
+
+fn run_find(c: Cli, started: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let c2 = c.clone()
+    let paths = c.paths.clone()
+    let pattern = c.pattern.clone()
+    // "rakesift find PATH" with no pattern: if the single positional is a directory or file that exists, treat it as a path
+    if pattern.len() > 0 && paths.len() == 0 && exists_quiet2(pattern) && !regex_forced(pattern) {
+        paths = [pattern.clone()]
+        pattern = ""
+    } else if pattern.len() > 0 && paths.len() > 0 && !exists_quiet2(pattern) && exists_quiet2(paths[0]) == false {
+        // leave as is
+    }
+    if paths.len() == 0 { paths.push(".") }
+    // if pattern looks like a path and exists but user meant pattern? handled above only when alone.
+    let filters = try { build_filters(c2, pattern)? } catch { Fault { msg: why } => { err("rakesift: ${why}"); return 2 } }
+    let col = collect(paths, c2)
+    let mut_errors = col.errors.clone()
+    let picked: Vec<Found> = []
+    for e in col.files {
+        if passes(filters, e) { picked.push(e.clone()) }
+    }
+    let sorted = sort_found(picked, c2.sort)
+    let color = use_color(c2)
+    let text = std.bytes.Bytes.new()
+    for e in sorted {
+        if c2.json {
+            let kind = if e.is_dir { "dir" } else { "file" }
+            text.push_str("{\"type\":\"${kind}\",\"path\":${std.json.Value.encode(std.json.Value.Str(e.rel.clone()))},\"size\":${e.size}}\n")
+        } else {
+            let p = e.rel.clone()
+            if color && e.is_dir { p = "${C_PATH}${p}/${C_RESET}" }
+            text.push_str(p)
+            text.push_str(if c2.print0 { "\u{0}" } else { "\n" })
+        }
+    }
+    out(finish(text))
+    for e in mut_errors { err("rakesift: ${e}") }
+    if c2.stats { err("rakesift: ${sorted.len()} paths, ${(std.perf.now_ns() - started) / 1000000} ms") }
+    if mut_errors.len() > 0 && sorted.len() == 0 { return 2 }
+    if sorted.len() == 0 { return 1 }
+    0
+}
+
+fn regex_forced(p: str) -> bool {
+    false
+}
+
+fn run_grep(c: Cli, started: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Threads } {
+    if !c.has_pattern { err("rakesift: missing PATTERN\nTry 'rakesift --help'."); return 2 }
+    let m = try { compile(c.pattern, c)? } catch { regex.Refused { .. } => { err("rakesift: bad regex '${c.pattern}'"); return 2 } }
+    let filters = try { build_filters(c, c.name)? } catch { Fault { msg: why } => { err("rakesift: ${why}"); return 2 } }
+    let stdin_mode = c.paths.len() == 0 && !std.sys.Stdio.is_tty(0)
+    let results: Vec<FileResult> = []
+    let errors: Vec<str> = []
+    let searched = 0u64
+    let filename = true
+    if stdin_mode {
+        let data = read_stdin()
+        results.push(search_bytes(m, "(standard input)", data, c.before, c.after, c.invert, c.max_count, true))
+        searched = 1
+        filename = match c.with_filename { Option.Some(b) => b, Option.None => false }
+    } else {
+        let paths = c.paths.clone()
+        if paths.len() == 0 { paths.push(".") }
+        let col = collect(paths, c)
+        errors = col.errors.clone()
+        let jobs: Vec<Job> = []
+        for e in col.files {
+            if e.is_dir { continue }
+            if !passes(filters, e) { continue }
+            let label = if col.single_file { e.path.clone() } else { e.rel.clone() }
+            jobs.push(Job { path: e.path.clone(), label: display_path(label) })
+        }
+        searched = jobs.len()
+        filename = match c.with_filename { Option.Some(b) => b, Option.None => !(col.single_file && jobs.len() == 1) }
+        let threads = if c.threads > 0 { c.threads } else { 8u64 }
+        results = search_jobs(jobs, m, c, threads)
+    }
+    let o = OutOpts {
+        color: use_color(c), line_numbers: c.line_numbers, filename: filename, only_matching: c.only_matching,
+        json: c.json, count: c.count, files_with_matches: c.files_with_matches, print0: c.print0,
+        context: c.before > 0 || c.after > 0,
+    }
+    let text = std.bytes.Bytes.new()
+    let matched_files = 0u64
+    let matched_lines = 0u64
+    let prev_printed = false
+    for r in results {
+        if r.error.len() > 0 { errors.push("${r.path}: ${r.error}"); continue }
+        if r.match_lines > 0 { matched_files = matched_files + 1; matched_lines = matched_lines + r.match_lines }
+        let piece = format_grep(r, o)
+        if piece.len() > 0 && o.context && prev_printed && !o.json {
+            let sep = if o.color { "${C_SEP}--${C_RESET}" } else { "--" }
+            text.push_str(sep); text.push_str("\n")
+        }
+        if piece.len() > 0 { prev_printed = true }
+        text.push_str(piece)
+    }
+    out(finish(text))
+    for e in errors { err("rakesift: ${e}") }
+    if c.stats { let ms = (std.perf.now_ns() - started) / 1000000; err("rakesift: ${searched} files searched, ${matched_files} files matched, ${matched_lines} matching lines, ${ms} ms") }
+    if matched_files == 0 { if errors.len() > 0 { return 2 }; return 1 }
+    0
+}
+
+fn search_jobs(jobs: Vec<Job>, m: regex.Matcher, c: Cli, threads: u64) -> Vec<FileResult> needs { std.sys.Fs, std.sys.Threads } {
+    let n = jobs.len()
+    if threads <= 1 || n < 16 {
+        let chunk = Chunk { jobs: jobs.clone(), matcher: m.clone(), before: c.before, after: c.after, invert: c.invert, max_count: c.max_count, text: c.text }
+        return search_chunk(move chunk)
+    }
+    let workers = if threads < n { threads } else { n }
+    let handles: Vec<std.sys.Thread<Vec<FileResult>>> = []
+    let opts: std.sys.Thread.Options = std.sys.Thread.Options {}
+    let started = 0u64
+    for w in 0..workers {
+        let part: Vec<Job> = []
+        let i = w
+        while i < n {
+            part.push(jobs[i].clone())
+            i = i + workers
+        }
+        let chunk = Chunk { jobs: part, matcher: m.clone(), before: c.before, after: c.after, invert: c.invert, max_count: c.max_count, text: c.text }
+        let spawned = std.sys.Thread.spawn(move chunk, opts, { move ch => search_chunk(move ch) })
+        match spawned {
+            Result.Ok(h) => { handles.push(h); started = started + 1 }
+            Result.Err(_) => {}
+        }
+    }
+    if started != workers {
+        // a thread could not start: finish what was started, then search serially
+        handles.drain_with({ move h => { let _ = std.sys.Thread.join(move h) } })
+        let chunk = Chunk { jobs: jobs.clone(), matcher: m.clone(), before: c.before, after: c.after, invert: c.invert, max_count: c.max_count, text: c.text }
+        return search_chunk(move chunk)
+    }
+    let parts: Vec<Vec<FileResult>> = []
+    handles.drain_with({ move h => { parts.push(std.sys.Thread.join(move h)) } })
+    // worker w holds jobs w, w + workers, ...; merge back into the original order
+    let out: Vec<FileResult> = []
+    for k in 0..n {
+        let w = k % workers
+        let idx = k / workers
+        out.push(parts[w][idx].clone())
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Threads, std.sys.Env } {
+    run(std.os.args())
+}

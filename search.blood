@@ -1,0 +1,84 @@
+namespace rakesift
+
+pub struct LineHit {
+    pub no: u64
+    pub text: str
+    pub matched: bool
+    pub spans: Vec<(u64, u64)>
+}
+
+pub struct FileResult {
+    pub path: str
+    pub hits: Vec<LineHit>
+    pub match_lines: u64
+    pub match_count: u64
+    pub binary: bool
+    pub error: str
+}
+
+pub fn split_lines(text: str) -> Vec<str> {
+    let lines = std.text.split(text, "\n")
+    if lines.len() > 0 && lines[lines.len() - 1].len() == 0 {
+        return lines.slice(0, lines.len() - 1).clone()
+    }
+    lines
+}
+
+pub fn looks_binary(data: [u8]) -> bool {
+    let n = if data.len() < 8192 { data.len() } else { 8192 }
+    for i in 0..n {
+        if data[i] == 0u8 { return true }
+    }
+    false
+}
+
+fn spans_in(m: regex.Matcher, line: str) -> Vec<(u64, u64)> {
+    let spans: Vec<(u64, u64)> = []
+    let all = regex.find_all(m, line)
+    for i in 0..all.len() {
+        let s = all[i]
+        if s.hi > s.lo { spans.push((s.lo, s.hi)) }
+    }
+    spans
+}
+
+/// Searches text. `before`/`after` add context lines around matching lines.
+pub fn search_text(m: regex.Matcher, path: str, text: str, before: u64, after: u64, invert: bool, max_count: u64) -> FileResult {
+    let lines = split_lines(text)
+    let n = lines.len()
+    let is_match: Vec<bool> = []
+    let spans: Vec<Vec<(u64, u64)>> = []
+    let match_lines = 0u64
+    let match_count = 0u64
+    for i in 0..n {
+        let line = lines[i].clone()
+        let sp = spans_in(m, line)
+        let hit = sp.len() > 0
+        if invert { hit = !hit; if hit { sp = [] } }
+        if hit && max_count > 0 && match_lines >= max_count { hit = false }
+        if hit { match_lines = match_lines + 1; match_count = match_count + if invert { 1 } else { sp.len() } }
+        is_match.push(hit)
+        spans.push(sp)
+    }
+    let hits: Vec<LineHit> = []
+    if match_lines > 0 {
+        for i in 0..n {
+            let show = is_match[i]
+            if !show {
+                // context: within `after` lines after a match, or `before` lines before a match
+                let lo = if i > after { i - after } else { 0 }
+                for j in lo..i { if is_match[j] { show = true } }
+                let hi = if i + before < n { i + before } else { n - 1 }
+                for j in (i + 1)..(hi + 1) { if is_match[j] { show = true } }
+            }
+            if show {
+                hits.push(LineHit { no: i + 1, text: lines[i].clone(), matched: is_match[i], spans: spans[i].clone() })
+            }
+        }
+    }
+    FileResult { path: path.clone(), hits: hits, match_lines: match_lines, match_count: match_count, binary: false, error: "" }
+}
+
+pub fn json_escape_ok(s: str) -> str {
+    std.json.Value.encode(std.json.Value.Str(s.clone()))
+}

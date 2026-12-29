@@ -1,0 +1,10 @@
+pub fn main() -> u8 {
+    // TODO: parse args
+    let name = "world"
+    greet(name)
+    0u8
+}
+
+fn greet(n: str) {
+    // todo later
+}

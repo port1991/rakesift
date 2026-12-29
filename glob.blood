@@ -1,0 +1,145 @@
+namespace rakesift
+
+/// One .gitignore rule.
+@derive(std.Eq)
+pub struct Rule {
+    pub base: str
+    pub negate: bool
+    pub dir_only: bool
+    pub anchored: bool
+    pub pattern: str
+}
+
+pub fn slice_str(s: str, a: u64, b: u64) -> str {
+    match std.text.get_view(s, a, b) {
+        Option.Some(v) => "${v}",
+        Option.None => "",
+    }
+}
+
+pub fn lower_ascii(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+/// Parses the contents of one ignore file located in directory `base` (relative to the walk root, "" for root).
+pub fn parse_ignore(base: str, text: str) -> Vec<Rule> {
+    let rules: Vec<Rule> = []
+    for raw in std.text.lines(text) {
+        let line = raw.clone()
+        if line.ends_with("\r") { line = slice_str(line, 0, line.len() - 1) }
+        // trailing spaces are ignored unless escaped
+        while line.ends_with(" ") && !line.ends_with("\\ ") { line = slice_str(line, 0, line.len() - 1) }
+        if line.len() == 0 || line.starts_with("#") { continue }
+        let negate = false
+        if line.starts_with("!") { negate = true; line = slice_str(line, 1, line.len()) }
+        else if line.starts_with("\\!") { line = slice_str(line, 1, line.len()) }
+        let dir_only = false
+        if line.ends_with("/") { dir_only = true; line = slice_str(line, 0, line.len() - 1) }
+        let anchored = false
+        if line.starts_with("/") { anchored = true; line = slice_str(line, 1, line.len()) }
+        else if line.contains("/") { anchored = true }
+        if line.len() == 0 { continue }
+        rules.push(Rule { base: base.clone(), negate: negate, dir_only: dir_only, anchored: anchored, pattern: line.clone() })
+    }
+    rules
+}
+
+/// Glob match of `pat` against `text`. `*` and `?` do not cross '/', `**` does.
+pub fn glob_match(pat: str, text: str) -> bool {
+    
+    gm(pat, 0, text, 0)
+}
+
+fn gm(p: str, pi: u64, t: str, ti: u64) -> bool {
+    if pi >= p.len() { return ti >= t.len() }
+    let c = std.text.byte(p, pi)
+    if c == 42u8 {
+        let double = pi + 1 < p.len() && std.text.byte(p, pi + 1) == 42u8
+        if double {
+            let next = pi + 2
+            // "**/" may also match zero directories
+            if next < p.len() && p.byte(next) == 47u8 {
+                if gm(p, next + 1, t, ti) { return true }
+            }
+            let k = ti
+            while true {
+                if gm(p, next, t, k) { return true }
+                if k >= t.len() { return false }
+                k = k + 1
+            }
+        }
+        let next = pi + 1
+        let k = ti
+        while true {
+            if gm(p, next, t, k) { return true }
+            if k >= t.len() || std.text.byte(t, k) == 47u8 { return false }
+            k = k + 1
+        }
+    }
+    if ti >= t.len() { return false }
+    if c == 63u8 {
+        if std.text.byte(t, ti) == 47u8 { return false }
+        return gm(p, pi + 1, t, ti + 1)
+    }
+    if c == 91u8 {
+        // character class
+        let j = pi + 1
+        let neg = false
+        if j < p.len() && (std.text.byte(p, j) == 33u8 || std.text.byte(p, j) == 94u8) { neg = true; j = j + 1 }
+        let matched = false
+        let first = true
+        while j < p.len() && (std.text.byte(p, j) != 93u8 || first) {
+            first = false
+            if j + 2 < p.len() && std.text.byte(p, j + 1) == 45u8 && std.text.byte(p, j + 2) != 93u8 {
+                if std.text.byte(t, ti) >= std.text.byte(p, j) && std.text.byte(t, ti) <= std.text.byte(p, j + 2) { matched = true }
+                j = j + 3
+            } else {
+                if std.text.byte(t, ti) == std.text.byte(p, j) { matched = true }
+                j = j + 1
+            }
+        }
+        if j >= p.len() {
+            // no closing bracket: literal '['
+            if std.text.byte(t, ti) != 91u8 { return false }
+            return gm(p, pi + 1, t, ti + 1)
+        }
+        if matched == neg || std.text.byte(t, ti) == 47u8 { return false }
+        return gm(p, j + 1, t, ti + 1)
+    }
+    if c == 92u8 && pi + 1 < p.len() {
+        if std.text.byte(t, ti) != std.text.byte(p, pi + 1) { return false }
+        return gm(p, pi + 2, t, ti + 1)
+    }
+    if c != std.text.byte(t, ti) { return false }
+    gm(p, pi + 1, t, ti + 1)
+}
+
+fn basename(path: str) -> str {
+    let i: Option<u64> = try { Option.Some(path.rfind("/")?) } catch { std.NotFound { .. } => Option.None<u64> }
+    match i {
+        Option.Some(k) => slice_str(path, k + 1, path.len()),
+        Option.None => path.clone(),
+    }
+}
+
+/// Tests one rule against a path relative to the walk root.
+pub fn rule_matches(r: Rule, rel: str, is_dir: bool) -> bool {
+    if r.dir_only && !is_dir { return false }
+    let sub = rel.clone()
+    if r.base.len() > 0 {
+        let prefix = "${r.base}/"
+        if !rel.starts_with(prefix) { return false }
+        sub = slice_str(rel, prefix.len(), rel.len())
+    }
+    if r.anchored { return glob_match(r.pattern, sub) }
+    glob_match(r.pattern, basename(sub))
+}
+
+/// Ignore verdict for a path: true if ignored. Later rules win, as in git.
+pub fn is_ignored(rules: Vec<Rule>, rel: str, is_dir: bool) -> bool {
+    let ignored = false
+    for r in rules {
+        if rule_matches(r, rel, is_dir) { ignored = !r.negate }
+    }
+    ignored
+}

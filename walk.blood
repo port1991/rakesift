@@ -1,0 +1,136 @@
+namespace rakesift
+
+pub struct Found {
+    pub path: str
+    pub rel: str
+    pub is_dir: bool
+    pub size: u64
+    pub mtime: i64
+}
+
+@derive(Copy)
+pub struct WalkOptions {
+    pub hidden: bool = false
+    pub no_ignore: bool = false
+    pub follow: bool = false
+    pub max_depth: u64 = 0
+}
+
+pub struct WalkResult {
+    pub entries: Vec<Found>
+    pub errors: Vec<str>
+}
+
+fn join(dir: str, name: str) -> str {
+    if dir.len() == 0 { return name.clone() }
+    if dir.ends_with("/") { return "${dir}${name}" }
+    "${dir}/${name}"
+}
+
+fn exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+fn read_quiet(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => "\n", std.Malformed { .. } => "\n" }
+}
+
+fn load_ignores(dir: str, rel: str, mut rules: Vec<Rule>) -> Vec<Rule> needs { std.sys.Fs } {
+    for name in [".gitignore", ".ignore"] {
+        let p = join(dir, name)
+        if exists_quiet(p) {
+            let more = parse_ignore(rel, read_quiet(p))
+            for r in more { rules.push(r.clone()) }
+        }
+    }
+    rules.clone()
+}
+
+fn sort_entries(mut entries: Vec<std.sys.DirEntry>) -> Vec<std.sys.DirEntry> {
+    entries.sort_by(|a, b| std.text.cmp(a.name, b.name))
+    entries.clone()
+}
+
+/// Walks `root`. `root` itself is reported when it is a file.
+pub fn walk(root: str, o: WalkOptions) -> WalkResult needs { std.sys.Fs } {
+    let result = WalkResult { entries: [], errors: [] }
+    let st = try { Option.Some(std.sys.Fs.lstat(root)?) } catch { std.sys.IoError { .. } => Option.None<std.sys.Stat> }
+    match st {
+        Option.None => { result.errors.push("${root}: no such file or directory"); return result }
+        Option.Some(s) => {
+            if s.kind == std.sys.FileKind.File {
+                result.entries.push(Found { path: root.clone(), rel: basename_of(root), is_dir: false, size: s.len, mtime: s.modified.ns })
+                return result
+            }
+        }
+    }
+    let rules: Vec<Rule> = []
+    if !o.no_ignore {
+        // parent ignore files above the root are not read; the root's own are
+        rules = load_ignores(root, "", mut rules)
+        if exists_quiet(join(root, ".git")) {
+            // nothing extra
+        }
+    }
+    let stack_dirs: Vec<(str, str, u64)> = [(root.clone(), "", 0u64)]
+    while stack_dirs.len() > 0 {
+        let top = stack_dirs[stack_dirs.len() - 1].clone()
+        stack_dirs = stack_dirs.slice(0, stack_dirs.len() - 1)
+        let dir = top.0.clone()
+        let rel = top.1.clone()
+        let depth = top.2
+        if !o.no_ignore && depth > 0 { rules = load_ignores(dir, rel, mut rules) }
+        let listing = try { Option.Some(std.sys.Fs.list(dir)?) } catch { std.sys.IoError { .. } => Option.None<Vec<std.sys.DirEntry>> }
+        let items = match listing {
+            Option.Some(l) => sort_entries(mut l),
+            Option.None => { result.errors.push("${dir}: cannot read directory"); continue }
+        }
+        let subdirs: Vec<(str, str, u64)> = []
+        for e in items {
+            let name = e.name.clone()
+            if name == ".git" { continue }
+            if !o.hidden && name.starts_with(".") { continue }
+            let child = join(dir, name)
+            let crel = if rel.len() == 0 { name.clone() } else { "${rel}/${name}" }
+            let lst = try { Option.Some(std.sys.Fs.lstat(child)?) } catch { std.sys.IoError { .. } => Option.None<std.sys.Stat> }
+            let s = match lst {
+                Option.Some(x) => x,
+                Option.None => { result.errors.push("${child}: cannot stat"); continue }
+            }
+            let kind = s.kind
+            if kind == std.sys.FileKind.Symlink {
+                if !o.follow { continue }
+                let ts = try { Option.Some(std.sys.Fs.stat(child)?) } catch { std.sys.IoError { .. } => Option.None<std.sys.Stat> }
+                match ts {
+                    Option.Some(x) => { kind = x.kind }
+                    Option.None => continue
+                }
+            }
+            let is_dir = kind == std.sys.FileKind.Dir
+            if !o.no_ignore && is_ignored(rules, crel, is_dir) { continue }
+            if kind == std.sys.FileKind.Dir {
+                result.entries.push(Found { path: child.clone(), rel: crel.clone(), is_dir: true, size: s.len, mtime: s.modified.ns })
+                if o.max_depth == 0 || depth + 1 < o.max_depth {
+                    subdirs.push((child, crel, depth + 1))
+                }
+            } else if kind == std.sys.FileKind.File {
+                result.entries.push(Found { path: child, rel: crel, is_dir: false, size: s.len, mtime: s.modified.ns })
+            }
+        }
+        // push in reverse so that sorted order comes out when popping
+        let n = subdirs.len()
+        for i in 0..n {
+            let d = subdirs[n - 1 - i]
+            stack_dirs.push((d.0.clone(), d.1.clone(), d.2))
+        }
+    }
+    result
+}
+
+pub fn basename_of(path: str) -> str {
+    let i: Option<u64> = try { Option.Some(path.rfind("/")?) } catch { std.NotFound { .. } => Option.None<u64> }
+    match i {
+        Option.Some(k) => slice_str(path, k + 1, path.len()),
+        Option.None => path.clone(),
+    }
+}

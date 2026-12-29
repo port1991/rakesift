@@ -1,0 +1,105 @@
+namespace rakesift
+
+pub const C_PATH: str = "\u{1b}[35m"
+pub const C_LINE: str = "\u{1b}[32m"
+pub const C_MATCH: str = "\u{1b}[1;31m"
+pub const C_RESET: str = "\u{1b}[0m"
+pub const C_SEP: str = "\u{1b}[36m"
+
+@derive(Copy)
+pub struct OutOpts {
+    pub color: bool
+    pub line_numbers: bool
+    pub filename: bool
+    pub only_matching: bool
+    pub json: bool
+    pub count: bool
+    pub files_with_matches: bool
+    pub print0: bool
+    pub context: bool
+}
+
+fn paint(on: bool, code: str, s: str) -> str {
+    if on { "${code}${s}${C_RESET}" } else { s.clone() }
+}
+
+fn json_str(s: str) -> str {
+    std.json.Value.encode(std.json.Value.Str(s.clone()))
+}
+
+fn push_highlight(mut out: std.bytes.Bytes, line: str, spans: Vec<(u64, u64)>, on: bool) {
+    if !on || spans.len() == 0 { out.push_str(line); return }
+    let at = 0u64
+    for s in spans {
+        if s.0 < at { continue }
+        out.push_str(slice_str(line, at, s.0))
+        out.push_str(C_MATCH)
+        out.push_str(slice_str(line, s.0, s.1))
+        out.push_str(C_RESET)
+        at = s.1
+    }
+    out.push_str(slice_str(line, at, line.len()))
+}
+
+/// Formats one file's grep results. `sep_before` says a context separator is needed before this file.
+pub fn format_grep(r: FileResult, o: OutOpts) -> str {
+    let out = std.bytes.Bytes.new()
+    let nl = if o.print0 { "\u{0}" } else { "\n" }
+    if r.binary {
+        if r.match_lines > 0 {
+            if o.files_with_matches { return "${paint(o.color, C_PATH, r.path)}${nl}" }
+            if o.count { return "${r.path}: ${r.match_lines}\n" }
+            return "Binary file ${r.path} matches\n"
+        }
+        return ""
+    }
+    if r.match_lines == 0 { return "" }
+    if o.files_with_matches { return "${paint(o.color, C_PATH, r.path)}${nl}" }
+    if o.count {
+        let p = if o.filename { "${paint(o.color, C_PATH, r.path)}:" } else { "" }
+        return "${p}${r.match_lines}\n"
+    }
+    if o.json {
+        for h in r.hits {
+            let kind = if h.matched { "match" } else { "context" }
+            out.push_str("{\"type\":\"${kind}\",\"path\":${json_str(r.path)},\"line\":${h.no},\"text\":${json_str(h.text)},\"spans\":[")
+            let first = true
+            for s in h.spans {
+                if !first { out.push_str(",") }
+                first = false
+                out.push_str("[${s.0},${s.1}]")
+            }
+            out.push_str("]}\n")
+        }
+        return finish(out)
+    }
+    let prev = 0u64
+    for h in r.hits {
+        if o.context && prev > 0 && h.no > prev + 1 {
+            out.push_str(paint(o.color, C_SEP, "--"))
+            out.push_str("\n")
+        }
+        prev = h.no
+        let sep = if h.matched { ":" } else { "-" }
+        let csep = paint(o.color, C_SEP, sep)
+        let prefix = ""
+        if o.filename { prefix = "${prefix}${paint(o.color, C_PATH, r.path)}${csep}" }
+        if o.line_numbers { prefix = "${prefix}${paint(o.color, C_LINE, "${h.no}")}${csep}" }
+        if o.only_matching && h.matched {
+            for s in h.spans {
+                out.push_str(prefix)
+                out.push_str(paint(o.color, C_MATCH, slice_str(h.text, s.0, s.1)))
+                out.push_str("\n")
+            }
+            continue
+        }
+        out.push_str(prefix)
+        if h.matched { push_highlight(mut out, h.text, h.spans, o.color) } else { out.push_str(h.text) }
+        out.push_str("\n")
+    }
+    finish(out)
+}
+
+pub fn finish(b: std.bytes.Bytes) -> str {
+    try { b.to_str()? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(b) }
+}

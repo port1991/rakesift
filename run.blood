@@ -1,0 +1,52 @@
+namespace rakesift
+
+pub struct Job {
+    pub path: str
+    pub label: str
+}
+
+pub struct Chunk {
+    pub jobs: Vec<Job>
+    pub matcher: regex.Matcher
+    pub before: u64
+    pub after: u64
+    pub invert: bool
+    pub max_count: u64
+    pub text: bool
+}
+
+fn read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try { Option.Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => Option.None<Vec<u8>> }
+}
+
+priv fn search_one(m: regex.Matcher, job: Job, before: u64, after: u64, invert: bool, max_count: u64, text_mode: bool) -> FileResult needs { std.sys.Fs } {
+    let data = match read_file(job.path) {
+        Option.Some(d) => d,
+        Option.None => { return FileResult { path: job.label.clone(), hits: [], match_lines: 0, match_count: 0, binary: false, error: "cannot read" } }
+    }
+    search_bytes(m, job.label, data, before, after, invert, max_count, text_mode)
+}
+
+priv fn search_bytes(m: regex.Matcher, label: str, data: [u8], before: u64, after: u64, invert: bool, max_count: u64, text_mode: bool) -> FileResult {
+    if !text_mode && looks_binary(data) {
+        // report binary files only if they match somewhere
+        let t = std.text.from_utf8_lossy(data)
+        let r = search_text(m, label, t, 0, 0, invert, max_count)
+        return FileResult { path: label.clone(), hits: [], match_lines: r.match_lines, match_count: r.match_count, binary: true, error: "" }
+    }
+    let t = std.text.from_utf8_lossy(data)
+    search_text(m, label, t, before, after, invert, max_count)
+}
+
+pub fn search_chunk(move c: Chunk) -> Vec<FileResult> needs { std.sys.Fs } {
+    let out: Vec<FileResult> = []
+    for j in c.jobs {
+        out.push(search_one(c.matcher, j, c.before, c.after, c.invert, c.max_count, c.text))
+    }
+    out
+}
+
+pub fn cpu_count() -> u64 needs { std.os.Libc } {
+    let n = std.os.cpu_count()
+    if n == 0 { 1 } else { n }
+}
